@@ -1,6 +1,16 @@
 
 public class CPUschedule
 {
+    enum SchedulingAlgorithm
+    {
+        FCFS, SJF, RR, HHRN, SRTF
+    }
+
+    enum EventType
+    {
+        ARRIVAL, DEPARTURE, QUANTUM_EXPIRE
+    }
+
     class Process
     {
         private int processID;
@@ -11,5 +21,12 @@ public class CPUschedule
         private double finishTime;
         
 
+    }
+
+    class Event
+    {
+        private double eventTime;
+        EventType eventType;
+        Process process;
     }
 }
