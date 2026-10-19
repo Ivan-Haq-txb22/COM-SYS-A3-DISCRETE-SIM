@@ -75,11 +75,8 @@ public class CPUSchedulingSimulator {
     }
 
     /**
-     * Step 2 event-engine foundation.
-     *
-     * At this stage, the engine schedules and handles ARR events only.
-     * DEP and QUANTUM_EXPIRE are defined now so later steps can extend this
-     * same event queue without replacing its structure.
+     * Step 2-3 event engine.
+     * Step 3 implements FCFS CPU dispatch and process completion.
      */
     static class Simulation {
         private final PriorityQueue<Event> eventQueue =
@@ -88,13 +85,16 @@ public class CPUSchedulingSimulator {
                           .thenComparingLong(e -> e.sequence)
             );
 
-        // FIFO placeholder for now. Later steps will make selection depend
-        // on the chosen scheduling policy.
+        // FCFS ready queue: processes wait in arrival order.
         private final Queue<Process> readyQueue = new ArrayDeque<>();
 
         private double clock = 0.0;
+        private double cpuBusyTime = 0.0;
+        private double readyQueueArea = 0.0;
         private long nextSequence = 0L;
-        private int processedArrivalEvents = 0;
+        private int arrivalEventsProcessed = 0;
+        private int completedProcesses = 0;
+        private Process runningProcess = null;
 
         Simulation(Process[] processes) {
             for (Process process : processes) {
@@ -112,12 +112,23 @@ public class CPUSchedulingSimulator {
         }
 
         /**
-         * Processes all currently scheduled arrival events by jumping clock
-         * directly to each event time. No per-millisecond loop is used.
+         * Run FCFS using discrete events. The clock advances only to the
+         * next arrival or CPU completion, never one millisecond at a time.
          */
-        void processArrivalsOnly() {
+        void runFCFS() {
             while (!eventQueue.isEmpty()) {
                 Event event = eventQueue.poll();
+
+                // Account for the interval using the state that existed
+                // between the previous event and this event.
+                double elapsed = event.time - clock;
+                if (elapsed < 0.0) {
+                    throw new IllegalStateException("Event queue moved backward in time.");
+                }
+                if (runningProcess != null) {
+                    cpuBusyTime += elapsed;
+                }
+                readyQueueArea += readyQueue.size() * elapsed;
                 clock = event.time;
 
                 switch (event.type) {
@@ -125,39 +136,117 @@ public class CPUSchedulingSimulator {
                         handleArrival(event);
                         break;
                     case DEP:
+                        handleDeparture(event);
+                        break;
                     case QUANTUM_EXPIRE:
-                        // These event handlers are implemented in later steps.
                         throw new IllegalStateException(
-                            "Event type " + event.type
-                            + " is not enabled in Step 2 yet."
+                            "QUANTUM_EXPIRE is not used by FCFS."
                         );
                 }
+            }
+
+            if (completedProcesses == 0) {
+                throw new IllegalStateException("No processes completed.");
             }
         }
 
         private void handleArrival(Event event) {
             Process process = event.process;
             readyQueue.add(process);
-            processedArrivalEvents++;
+            arrivalEventsProcessed++;
 
-            // Only print a small sample to avoid flooding the terminal.
-            if (processedArrivalEvents <= 5) {
+            if (arrivalEventsProcessed <= 5) {
                 System.out.printf(
                     "t = %10.2f ms | ARR | Process %d enters ready queue (RQ size = %d)%n",
                     clock, process.id, readyQueue.size()
                 );
             }
+
+            dispatchIfIdle();
         }
 
-        void printSummary() {
+        private void handleDeparture(Event event) {
+            Process process = event.process;
+
+            if (runningProcess == null || runningProcess.id != process.id) {
+                throw new IllegalStateException(
+                    "Departure event does not match the running process."
+                );
+            }
+
+            process.remainingServiceTime = 0.0;
+            process.completionTime = clock;
+            completedProcesses++;
+
+            if (completedProcesses <= 5 || completedProcesses == 1000) {
+                System.out.printf(
+                    "t = %10.2f ms | DEP | Process %d completed (%d completed total)%n",
+                    clock, process.id, completedProcesses
+                );
+            }
+
+            runningProcess = null;
+            dispatchIfIdle();
+        }
+
+        private void dispatchIfIdle() {
+            if (runningProcess != null || readyQueue.isEmpty()) {
+                return;
+            }
+
+            runningProcess = readyQueue.remove();
+
+            if (runningProcess.startTime < 0.0) {
+                runningProcess.startTime = clock;
+            }
+
+            double finishTime = clock + runningProcess.remainingServiceTime;
+            scheduleEvent(finishTime, EventType.DEP, runningProcess);
+
+            if (completedProcesses < 5) {
+                System.out.printf(
+                    "t = %10.2f ms | DISPATCH | Process %d starts; expected completion %.2f ms%n",
+                    clock, runningProcess.id, finishTime
+                );
+            }
+        }
+
+        void printSummary(Process[] processes) {
+            double totalTurnaround = 0.0;
+            double totalWaiting = 0.0;
+            double totalResponse = 0.0;
+
+            for (Process process : processes) {
+                double turnaround = process.completionTime - process.arrivalTime;
+                double waiting = turnaround - process.serviceTime;
+                double response = process.startTime - process.arrivalTime;
+
+                totalTurnaround += turnaround;
+                totalWaiting += waiting;
+                totalResponse += response;
+            }
+
+            int count = processes.length;
+            double avgTurnaround = totalTurnaround / count;
+            double avgWaiting = totalWaiting / count;
+            double avgResponse = totalResponse / count;
+            double cpuUtilization = clock > 0.0 ? 100.0 * cpuBusyTime / clock : 0.0;
+            double throughput = clock > 0.0 ? count / (clock / 1000.0) : 0.0;
+            double avgReadyQueueLength = clock > 0.0 ? readyQueueArea / clock : 0.0;
+
             System.out.println();
-            System.out.println("Step 2 event-engine summary");
-            System.out.printf("Events processed: %d%n", processedArrivalEvents);
-            System.out.printf("Final clock time: %.2f ms%n", clock);
-            System.out.printf("Processes in ready queue: %d%n", readyQueue.size());
-            System.out.println(
-                "CPU execution is not implemented yet; that is added in the next step."
-            );
+            System.out.println("Step 3 FCFS simulation summary");
+            System.out.printf("Arrival events processed: %d%n", arrivalEventsProcessed);
+            System.out.printf("Processes completed: %d%n", completedProcesses);
+            System.out.printf("Simulation completion time: %.2f ms (%.4f s)%n",
+                              clock, clock / 1000.0);
+            System.out.printf("CPU busy time: %.2f ms%n", cpuBusyTime);
+            System.out.printf("Average turnaround time: %.2f ms%n", avgTurnaround);
+            System.out.printf("Average waiting time: %.2f ms%n", avgWaiting);
+            System.out.printf("Average response time: %.2f ms%n", avgResponse);
+            System.out.printf("CPU utilization: %.2f%%%n", cpuUtilization);
+            System.out.printf("Throughput: %.4f processes/second%n", throughput);
+            System.out.printf("Average ready queue length: %.4f%n", avgReadyQueueLength);
         }
     }
 
@@ -284,11 +373,11 @@ public class CPUSchedulingSimulator {
             printWorkloadSummary(workload, inputFile);
 
             System.out.println();
-            System.out.println("Step 2: Processing arrival events with the event queue...");
+            System.out.println("Step 3: Running FCFS with the discrete-event engine...");
             Process[] simulationProcesses = copyWorkload(workload);
             Simulation simulation = new Simulation(simulationProcesses);
-            simulation.processArrivalsOnly();
-            simulation.printSummary();
+            simulation.runFCFS();
+            simulation.printSummary(simulationProcesses);
         } catch (IOException e) {
             System.err.println("Could not load the Assignment 1 workload: " + e.getMessage());
             System.err.println("Make sure processes.dat exists and contains records formatted as:");
