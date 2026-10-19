@@ -1,4 +1,3 @@
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -10,12 +9,14 @@ import java.util.PriorityQueue;
 public class CPUSchedulingSimulator {
 
     private static final double RR_QUANTUM = 2.0;
+    private static final double EPSILON = 1e-9;
 
     enum Policy {
         FCFS,
         SJF,
         SRTF,
-        RR
+        RR,
+        HRRN
     }
 
     enum EventType {
@@ -106,24 +107,26 @@ public class CPUSchedulingSimulator {
 
                 double elapsed = event.time - clock;
 
-                if (elapsed < 0) {
+                if (elapsed < -EPSILON) {
                     throw new IllegalStateException(
                             "Event occurred before current clock."
                     );
                 }
 
-                // Account for CPU execution during this time interval.
+                if (elapsed < 0) {
+                    elapsed = 0;
+                }
+
                 if (runningProcess != null) {
                     runningProcess.remainingServiceTime -= elapsed;
                     cpuBusyTime += elapsed;
 
                     if (runningProcess.remainingServiceTime < 0
-                            && runningProcess.remainingServiceTime > -1e-9) {
+                            && runningProcess.remainingServiceTime > -EPSILON) {
                         runningProcess.remainingServiceTime = 0;
                     }
                 }
 
-                // Integrate ready-queue length over elapsed time.
                 readyQueueArea += readyQueue.size() * elapsed;
                 clock = event.time;
 
@@ -141,6 +144,12 @@ public class CPUSchedulingSimulator {
                         break;
                 }
             }
+
+            if (completedProcesses != allProcesses.size()) {
+                throw new IllegalStateException(
+                        "Simulation ended before all processes completed."
+                );
+            }
         }
 
         private void handleArrival(Process process) {
@@ -150,7 +159,6 @@ public class CPUSchedulingSimulator {
                     && process.remainingServiceTime
                     < runningProcess.remainingServiceTime) {
 
-                // Preempt the running process and save its remaining time.
                 Process preempted = runningProcess;
                 runningProcess = null;
 
@@ -186,13 +194,10 @@ public class CPUSchedulingSimulator {
                 return;
             }
 
-            // A valid quantum event means this process still has work.
-            Process expiredProcess = runningProcess;
+            Process expired = runningProcess;
             runningProcess = null;
 
-            // RR sends the interrupted process to the back of the queue.
-            readyQueue.add(expiredProcess);
-
+            readyQueue.add(expired);
             dispatchIfIdle();
         }
 
@@ -203,8 +208,14 @@ public class CPUSchedulingSimulator {
                     == runningProcess.dispatchVersion;
         }
 
+        private double responseRatio(Process process) {
+            double waitingTime = clock - process.arrivalTime;
+
+            return (waitingTime + process.serviceTime)
+                    / process.serviceTime;
+        }
+
         private int selectNextProcessIndex() {
-            // FCFS and RR use FIFO order.
             if (policy == Policy.FCFS || policy == Policy.RR) {
                 return 0;
             }
@@ -215,19 +226,46 @@ public class CPUSchedulingSimulator {
                 Process candidate = readyQueue.get(i);
                 Process best = readyQueue.get(bestIndex);
 
-                double candidateTime =
-                        policy == Policy.SRTF
-                                ? candidate.remainingServiceTime
-                                : candidate.serviceTime;
+                boolean candidateIsBetter = false;
 
-                double bestTime =
-                        policy == Policy.SRTF
-                                ? best.remainingServiceTime
-                                : best.serviceTime;
+                switch (policy) {
+                    case SJF:
+                        if (candidate.serviceTime < best.serviceTime) {
+                            candidateIsBetter = true;
+                        } else if (candidate.serviceTime == best.serviceTime
+                                && candidate.id < best.id) {
+                            candidateIsBetter = true;
+                        }
+                        break;
 
-                if (candidateTime < bestTime
-                        || (candidateTime == bestTime
-                        && candidate.id < best.id)) {
+                    case SRTF:
+                        if (candidate.remainingServiceTime
+                                < best.remainingServiceTime) {
+                            candidateIsBetter = true;
+                        } else if (candidate.remainingServiceTime
+                                == best.remainingServiceTime
+                                && candidate.id < best.id) {
+                            candidateIsBetter = true;
+                        }
+                        break;
+
+                    case HRRN:
+                        double candidateRatio = responseRatio(candidate);
+                        double bestRatio = responseRatio(best);
+
+                        if (candidateRatio > bestRatio + EPSILON) {
+                            candidateIsBetter = true;
+                        } else if (Math.abs(candidateRatio - bestRatio)
+                                <= EPSILON && candidate.id < best.id) {
+                            candidateIsBetter = true;
+                        }
+                        break;
+
+                    default:
+                        break;
+                }
+
+                if (candidateIsBetter) {
                     bestIndex = i;
                 }
             }
@@ -276,8 +314,7 @@ public class CPUSchedulingSimulator {
                 double turnaround =
                         process.completionTime - process.arrivalTime;
 
-                double waiting =
-                        turnaround - process.serviceTime;
+                double waiting = turnaround - process.serviceTime;
 
                 double response =
                         process.startTime - process.arrivalTime;
@@ -305,12 +342,14 @@ public class CPUSchedulingSimulator {
             System.out.println();
             System.out.println("========================================");
             System.out.println("Scheduling Policy: " + policy);
+
             if (policy == Policy.RR) {
                 System.out.printf(
                         "Time quantum:              %.1f ms%n",
                         RR_QUANTUM
                 );
             }
+
             System.out.println("========================================");
             System.out.printf(
                     "Processes arrived:           %d%n",
