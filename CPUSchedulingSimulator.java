@@ -1,3 +1,4 @@
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -8,15 +9,19 @@ import java.util.PriorityQueue;
 
 public class CPUSchedulingSimulator {
 
+    private static final double RR_QUANTUM = 2.0;
+
     enum Policy {
         FCFS,
         SJF,
-        SRTF
+        SRTF,
+        RR
     }
 
     enum EventType {
         ARRIVAL,
-        DEPARTURE
+        DEPARTURE,
+        QUANTUM_EXPIRE
     }
 
     static class Process {
@@ -47,12 +52,8 @@ public class CPUSchedulingSimulator {
         long sequence;
         int dispatchVersion;
 
-        Event(
-                double time,
-                EventType type,
-                Process process,
-                long sequence,
-                int dispatchVersion) {
+        Event(double time, EventType type, Process process,
+              long sequence, int dispatchVersion) {
             this.time = time;
             this.type = type;
             this.process = process;
@@ -71,6 +72,7 @@ public class CPUSchedulingSimulator {
                 );
 
         private final List<Process> readyQueue = new ArrayList<>();
+        private final List<Process> allProcesses = new ArrayList<>();
 
         private double clock = 0;
         private double cpuBusyTime = 0;
@@ -85,6 +87,7 @@ public class CPUSchedulingSimulator {
 
         Simulation(Process[] processes, Policy policy) {
             this.policy = policy;
+            allProcesses.addAll(List.of(processes));
 
             for (Process process : processes) {
                 events.add(new Event(
@@ -109,18 +112,18 @@ public class CPUSchedulingSimulator {
                     );
                 }
 
-                // Account for CPU execution and ready-queue occupancy.
+                // Account for CPU execution during this time interval.
                 if (runningProcess != null) {
                     runningProcess.remainingServiceTime -= elapsed;
                     cpuBusyTime += elapsed;
 
-                    // Avoid tiny floating-point errors.
                     if (runningProcess.remainingServiceTime < 0
                             && runningProcess.remainingServiceTime > -1e-9) {
                         runningProcess.remainingServiceTime = 0;
                     }
                 }
 
+                // Integrate ready-queue length over elapsed time.
                 readyQueueArea += readyQueue.size() * elapsed;
                 clock = event.time;
 
@@ -132,6 +135,10 @@ public class CPUSchedulingSimulator {
                     case DEPARTURE:
                         handleDeparture(event);
                         break;
+
+                    case QUANTUM_EXPIRE:
+                        handleQuantumExpiration(event);
+                        break;
                 }
             }
         }
@@ -139,41 +146,30 @@ public class CPUSchedulingSimulator {
         private void handleArrival(Process process) {
             arrivalEventsProcessed++;
 
-            if (policy != Policy.SRTF || runningProcess == null) {
-                readyQueue.add(process);
-
-                if (runningProcess == null) {
-                    dispatchIfIdle();
-                }
-
-                return;
-            }
-
-            // SRTF: compare the new process with the running process.
-            if (process.remainingServiceTime
+            if (policy == Policy.SRTF && runningProcess != null
+                    && process.remainingServiceTime
                     < runningProcess.remainingServiceTime) {
 
-                Process preemptedProcess = runningProcess;
+                // Preempt the running process and save its remaining time.
+                Process preempted = runningProcess;
                 runningProcess = null;
 
-                // Save the interrupted process for later resumption.
-                readyQueue.add(preemptedProcess);
+                readyQueue.add(preempted);
                 readyQueue.add(process);
 
                 dispatchIfIdle();
+                return;
+            }
 
-            } else {
-                // The running process remains on the CPU.
-                readyQueue.add(process);
+            readyQueue.add(process);
+
+            if (runningProcess == null) {
+                dispatchIfIdle();
             }
         }
 
         private void handleDeparture(Event event) {
-            // Ignore a departure from an earlier, invalid dispatch.
-            if (runningProcess == null
-                    || event.process != runningProcess
-                    || event.dispatchVersion
-                    != runningProcess.dispatchVersion) {
+            if (!isCurrentEvent(event)) {
                 return;
             }
 
@@ -182,13 +178,34 @@ public class CPUSchedulingSimulator {
             completedProcesses++;
 
             runningProcess = null;
+            dispatchIfIdle();
+        }
+
+        private void handleQuantumExpiration(Event event) {
+            if (!isCurrentEvent(event)) {
+                return;
+            }
+
+            // A valid quantum event means this process still has work.
+            Process expiredProcess = runningProcess;
+            runningProcess = null;
+
+            // RR sends the interrupted process to the back of the queue.
+            readyQueue.add(expiredProcess);
 
             dispatchIfIdle();
         }
 
+        private boolean isCurrentEvent(Event event) {
+            return runningProcess != null
+                    && event.process == runningProcess
+                    && event.dispatchVersion
+                    == runningProcess.dispatchVersion;
+        }
+
         private int selectNextProcessIndex() {
-            // FCFS selects the process that entered the queue first.
-            if (policy == Policy.FCFS) {
+            // FCFS and RR use FIFO order.
+            if (policy == Policy.FCFS || policy == Policy.RR) {
                 return 0;
             }
 
@@ -198,17 +215,15 @@ public class CPUSchedulingSimulator {
                 Process candidate = readyQueue.get(i);
                 Process best = readyQueue.get(bestIndex);
 
-                double candidateTime;
-                double bestTime;
+                double candidateTime =
+                        policy == Policy.SRTF
+                                ? candidate.remainingServiceTime
+                                : candidate.serviceTime;
 
-                if (policy == Policy.SRTF) {
-                    candidateTime = candidate.remainingServiceTime;
-                    bestTime = best.remainingServiceTime;
-                } else {
-                    // SJF compares original service times.
-                    candidateTime = candidate.serviceTime;
-                    bestTime = best.serviceTime;
-                }
+                double bestTime =
+                        policy == Policy.SRTF
+                                ? best.remainingServiceTime
+                                : best.serviceTime;
 
                 if (candidateTime < bestTime
                         || (candidateTime == bestTime
@@ -228,20 +243,24 @@ public class CPUSchedulingSimulator {
             int index = selectNextProcessIndex();
             runningProcess = readyQueue.remove(index);
 
-            // Response time uses the first time the process gets CPU access.
             if (runningProcess.startTime < 0) {
                 runningProcess.startTime = clock;
             }
 
-            // Every dispatch gets a new version.
             runningProcess.dispatchVersion++;
 
-            double departureTime =
-                    clock + runningProcess.remainingServiceTime;
+            double runDuration = runningProcess.remainingServiceTime;
+            EventType nextEventType = EventType.DEPARTURE;
+
+            if (policy == Policy.RR
+                    && runningProcess.remainingServiceTime > RR_QUANTUM) {
+                runDuration = RR_QUANTUM;
+                nextEventType = EventType.QUANTUM_EXPIRE;
+            }
 
             events.add(new Event(
-                    departureTime,
-                    EventType.DEPARTURE,
+                    clock + runDuration,
+                    nextEventType,
                     runningProcess,
                     sequence++,
                     runningProcess.dispatchVersion
@@ -253,13 +272,6 @@ public class CPUSchedulingSimulator {
             double totalWaiting = 0;
             double totalResponse = 0;
 
-            for (Event event : events) {
-                // Events are normally exhausted when run() finishes.
-                // No metrics are collected from the remaining event queue.
-            }
-
-            // Completion and service metrics are gathered from the
-            // process list retained by the simulation.
             for (Process process : allProcesses) {
                 double turnaround =
                         process.completionTime - process.arrivalTime;
@@ -282,7 +294,7 @@ public class CPUSchedulingSimulator {
             double averageResponse = totalResponse / count;
 
             double cpuUtilization =
-                    clock > 0 ? (cpuBusyTime / clock) * 100.0 : 0;
+                    clock > 0 ? cpuBusyTime / clock * 100.0 : 0;
 
             double throughput =
                     clock > 0 ? count / (clock / 1000.0) : 0;
@@ -293,6 +305,12 @@ public class CPUSchedulingSimulator {
             System.out.println();
             System.out.println("========================================");
             System.out.println("Scheduling Policy: " + policy);
+            if (policy == Policy.RR) {
+                System.out.printf(
+                        "Time quantum:              %.1f ms%n",
+                        RR_QUANTUM
+                );
+            }
             System.out.println("========================================");
             System.out.printf(
                     "Processes arrived:           %d%n",
@@ -335,13 +353,6 @@ public class CPUSchedulingSimulator {
                     averageReadyQueueLength
             );
         }
-
-        private final List<Process> allProcesses = new ArrayList<>();
-
-        private void retainProcesses(Process[] processes) {
-            allProcesses.clear();
-            allProcesses.addAll(List.of(processes));
-        }
     }
 
     static Process[] loadProcesses(Path path) throws IOException {
@@ -355,7 +366,6 @@ public class CPUSchedulingSimulator {
                 continue;
             }
 
-            // Skip the column header.
             if (line.toLowerCase().contains("process_id")) {
                 continue;
             }
@@ -369,13 +379,15 @@ public class CPUSchedulingSimulator {
             }
 
             int id = Integer.parseInt(fields[0].trim());
-            double arrivalTime = Double.parseDouble(fields[1].trim());
-            double serviceTime = Double.parseDouble(fields[2].trim());
+            double arrivalTime =
+                    Double.parseDouble(fields[1].trim());
+            double serviceTime =
+                    Double.parseDouble(fields[2].trim());
 
             if (arrivalTime < 0 || serviceTime <= 0) {
                 throw new IllegalArgumentException(
-                        "Arrival time must be nonnegative and "
-                                + "service time must be positive: " + line
+                        "Arrival time must be nonnegative and service "
+                                + "time must be positive: " + line
                 );
             }
 
@@ -413,18 +425,19 @@ public class CPUSchedulingSimulator {
                 return;
             }
 
-            System.out.println("Loaded workload: " + workload.length
-                    + " processes");
-            System.out.println("Input file: " + inputPath.toAbsolutePath());
+            System.out.println(
+                    "Loaded workload: " + workload.length + " processes"
+            );
+            System.out.println(
+                    "Input file: " + inputPath.toAbsolutePath()
+            );
 
             for (Policy policy : Policy.values()) {
-                Process[] simulationWorkload = copyWorkload(workload);
+                Process[] simulationWorkload =
+                        copyWorkload(workload);
 
                 Simulation simulation =
                         new Simulation(simulationWorkload, policy);
-
-                // Retain the process objects so summary metrics can be read.
-                simulation.retainProcesses(simulationWorkload);
 
                 simulation.run();
                 simulation.printSummary();
