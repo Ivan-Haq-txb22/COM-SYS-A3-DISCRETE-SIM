@@ -1,3 +1,4 @@
+
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -5,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
+import java.util.Locale;
 
 public class CPUSchedulingSimulator {
 
@@ -12,17 +14,11 @@ public class CPUSchedulingSimulator {
     private static final double EPSILON = 1e-9;
 
     enum Policy {
-        FCFS,
-        SJF,
-        SRTF,
-        RR,
-        HRRN
+        FCFS, SJF, SRTF, RR, HRRN
     }
 
     enum EventType {
-        ARRIVAL,
-        DEPARTURE,
-        QUANTUM_EXPIRE
+        ARRIVAL, DEPARTURE, QUANTUM_EXPIRE
     }
 
     static class Process {
@@ -63,8 +59,36 @@ public class CPUSchedulingSimulator {
         }
     }
 
+    static class Metrics {
+        String name;
+        double completionTime;
+        double cpuBusyTime;
+        double averageTurnaround;
+        double averageWaiting;
+        double averageResponse;
+        double cpuUtilization;
+        double throughput;
+        double averageReadyQueueLength;
+
+        Metrics(String name, double completionTime, double cpuBusyTime,
+                double averageTurnaround, double averageWaiting,
+                double averageResponse, double cpuUtilization,
+                double throughput, double averageReadyQueueLength) {
+            this.name = name;
+            this.completionTime = completionTime;
+            this.cpuBusyTime = cpuBusyTime;
+            this.averageTurnaround = averageTurnaround;
+            this.averageWaiting = averageWaiting;
+            this.averageResponse = averageResponse;
+            this.cpuUtilization = cpuUtilization;
+            this.throughput = throughput;
+            this.averageReadyQueueLength = averageReadyQueueLength;
+        }
+    }
+
     static class Simulation {
         private final Policy policy;
+        private final double rrQuantum;
 
         private final PriorityQueue<Event> events =
                 new PriorityQueue<>(
@@ -78,7 +102,6 @@ public class CPUSchedulingSimulator {
         private double clock = 0;
         private double cpuBusyTime = 0;
         private double readyQueueArea = 0;
-
         private long sequence = 0;
 
         private int arrivalEventsProcessed = 0;
@@ -87,7 +110,18 @@ public class CPUSchedulingSimulator {
         private Process runningProcess = null;
 
         Simulation(Process[] processes, Policy policy) {
+            this(processes, policy, RR_QUANTUM);
+        }
+
+        Simulation(Process[] processes, Policy policy, double rrQuantum) {
+            if (rrQuantum <= 0) {
+                throw new IllegalArgumentException(
+                        "Round Robin quantum must be positive."
+                );
+            }
+
             this.policy = policy;
+            this.rrQuantum = rrQuantum;
             allProcesses.addAll(List.of(processes));
 
             for (Process process : processes) {
@@ -134,11 +168,9 @@ public class CPUSchedulingSimulator {
                     case ARRIVAL:
                         handleArrival(event.process);
                         break;
-
                     case DEPARTURE:
                         handleDeparture(event);
                         break;
-
                     case QUANTUM_EXPIRE:
                         handleQuantumExpiration(event);
                         break;
@@ -157,7 +189,7 @@ public class CPUSchedulingSimulator {
 
             if (policy == Policy.SRTF && runningProcess != null
                     && process.remainingServiceTime
-                    < runningProcess.remainingServiceTime) {
+                    < runningProcess.remainingServiceTime - EPSILON) {
 
                 Process preempted = runningProcess;
                 runningProcess = null;
@@ -210,7 +242,6 @@ public class CPUSchedulingSimulator {
 
         private double responseRatio(Process process) {
             double waitingTime = clock - process.arrivalTime;
-
             return (waitingTime + process.serviceTime)
                     / process.serviceTime;
         }
@@ -225,14 +256,15 @@ public class CPUSchedulingSimulator {
             for (int i = 1; i < readyQueue.size(); i++) {
                 Process candidate = readyQueue.get(i);
                 Process best = readyQueue.get(bestIndex);
-
                 boolean candidateIsBetter = false;
 
                 switch (policy) {
                     case SJF:
-                        if (candidate.serviceTime < best.serviceTime) {
+                        if (candidate.serviceTime
+                                < best.serviceTime - EPSILON) {
                             candidateIsBetter = true;
-                        } else if (candidate.serviceTime == best.serviceTime
+                        } else if (Math.abs(candidate.serviceTime
+                                - best.serviceTime) <= EPSILON
                                 && candidate.id < best.id) {
                             candidateIsBetter = true;
                         }
@@ -240,10 +272,10 @@ public class CPUSchedulingSimulator {
 
                     case SRTF:
                         if (candidate.remainingServiceTime
-                                < best.remainingServiceTime) {
+                                < best.remainingServiceTime - EPSILON) {
                             candidateIsBetter = true;
-                        } else if (candidate.remainingServiceTime
-                                == best.remainingServiceTime
+                        } else if (Math.abs(candidate.remainingServiceTime
+                                - best.remainingServiceTime) <= EPSILON
                                 && candidate.id < best.id) {
                             candidateIsBetter = true;
                         }
@@ -291,8 +323,8 @@ public class CPUSchedulingSimulator {
             EventType nextEventType = EventType.DEPARTURE;
 
             if (policy == Policy.RR
-                    && runningProcess.remainingServiceTime > RR_QUANTUM) {
-                runDuration = RR_QUANTUM;
+                    && runningProcess.remainingServiceTime > rrQuantum) {
+                runDuration = rrQuantum;
                 nextEventType = EventType.QUANTUM_EXPIRE;
             }
 
@@ -305,7 +337,7 @@ public class CPUSchedulingSimulator {
             ));
         }
 
-        void printSummary() {
+        Metrics calculateMetrics() {
             double totalTurnaround = 0;
             double totalWaiting = 0;
             double totalResponse = 0;
@@ -313,11 +345,8 @@ public class CPUSchedulingSimulator {
             for (Process process : allProcesses) {
                 double turnaround =
                         process.completionTime - process.arrivalTime;
-
                 double waiting = turnaround - process.serviceTime;
-
-                double response =
-                        process.startTime - process.arrivalTime;
+                double response = process.startTime - process.arrivalTime;
 
                 totalTurnaround += turnaround;
                 totalWaiting += waiting;
@@ -326,71 +355,64 @@ public class CPUSchedulingSimulator {
 
             int count = allProcesses.size();
 
-            double averageTurnaround = totalTurnaround / count;
-            double averageWaiting = totalWaiting / count;
-            double averageResponse = totalResponse / count;
+            return new Metrics(
+                    policy == Policy.RR
+                            ? "RR (q=" + rrQuantum + ")"
+                            : policy.toString(),
+                    clock,
+                    cpuBusyTime,
+                    totalTurnaround / count,
+                    totalWaiting / count,
+                    totalResponse / count,
+                    clock > 0 ? cpuBusyTime / clock * 100.0 : 0,
+                    clock > 0 ? count / (clock / 1000.0) : 0,
+                    clock > 0 ? readyQueueArea / clock : 0
+            );
+        }
 
-            double cpuUtilization =
-                    clock > 0 ? cpuBusyTime / clock * 100.0 : 0;
-
-            double throughput =
-                    clock > 0 ? count / (clock / 1000.0) : 0;
-
-            double averageReadyQueueLength =
-                    clock > 0 ? readyQueueArea / clock : 0;
+        void printSummary() {
+            Metrics m = calculateMetrics();
 
             System.out.println();
             System.out.println("========================================");
             System.out.println("Scheduling Policy: " + policy);
 
             if (policy == Policy.RR) {
-                System.out.printf(
-                        "Time quantum:              %.1f ms%n",
-                        RR_QUANTUM
-                );
+                System.out.printf(Locale.US,
+                        "Time quantum:              %.1f ms%n", rrQuantum);
             }
 
             System.out.println("========================================");
-            System.out.printf(
+            System.out.printf(Locale.US,
                     "Processes arrived:           %d%n",
-                    arrivalEventsProcessed
-            );
-            System.out.printf(
+                    arrivalEventsProcessed);
+            System.out.printf(Locale.US,
                     "Processes completed:         %d%n",
-                    completedProcesses
-            );
-            System.out.printf(
+                    completedProcesses);
+            System.out.printf(Locale.US,
                     "Total completion time:       %.2f ms%n",
-                    clock
-            );
-            System.out.printf(
+                    m.completionTime);
+            System.out.printf(Locale.US,
                     "Total CPU busy time:         %.2f ms%n",
-                    cpuBusyTime
-            );
-            System.out.printf(
+                    m.cpuBusyTime);
+            System.out.printf(Locale.US,
                     "Average turnaround time:     %.2f ms%n",
-                    averageTurnaround
-            );
-            System.out.printf(
+                    m.averageTurnaround);
+            System.out.printf(Locale.US,
                     "Average waiting time:        %.2f ms%n",
-                    averageWaiting
-            );
-            System.out.printf(
+                    m.averageWaiting);
+            System.out.printf(Locale.US,
                     "Average response time:       %.2f ms%n",
-                    averageResponse
-            );
-            System.out.printf(
+                    m.averageResponse);
+            System.out.printf(Locale.US,
                     "CPU utilization:             %.2f%%%n",
-                    cpuUtilization
-            );
-            System.out.printf(
+                    m.cpuUtilization);
+            System.out.printf(Locale.US,
                     "Throughput:                  %.4f processes/sec%n",
-                    throughput
-            );
-            System.out.printf(
+                    m.throughput);
+            System.out.printf(Locale.US,
                     "Average ready queue length:  %.4f%n",
-                    averageReadyQueueLength
-            );
+                    m.averageReadyQueueLength);
         }
     }
 
@@ -401,11 +423,8 @@ public class CPUSchedulingSimulator {
         for (String line : lines) {
             line = line.trim();
 
-            if (line.isEmpty()) {
-                continue;
-            }
-
-            if (line.toLowerCase().contains("process_id")) {
+            if (line.isEmpty()
+                    || line.toLowerCase(Locale.ROOT).contains("process_id")) {
                 continue;
             }
 
@@ -418,10 +437,8 @@ public class CPUSchedulingSimulator {
             }
 
             int id = Integer.parseInt(fields[0].trim());
-            double arrivalTime =
-                    Double.parseDouble(fields[1].trim());
-            double serviceTime =
-                    Double.parseDouble(fields[2].trim());
+            double arrivalTime = Double.parseDouble(fields[1].trim());
+            double serviceTime = Double.parseDouble(fields[2].trim());
 
             if (arrivalTime < 0 || serviceTime <= 0) {
                 throw new IllegalArgumentException(
@@ -451,10 +468,138 @@ public class CPUSchedulingSimulator {
         return copy;
     }
 
+    static Metrics runPolicy(Process[] workload, Policy policy,
+                             double quantum, boolean printDetails) {
+        Simulation simulation = new Simulation(
+                copyWorkload(workload), policy, quantum
+        );
+
+        simulation.run();
+
+        if (printDetails) {
+            simulation.printSummary();
+        }
+
+        return simulation.calculateMetrics();
+    }
+
+    static void printComparisonTable(List<Metrics> results) {
+        System.out.println();
+        System.out.println("### CS 3360 Assignment 3 Performance Summary ("
+                + results.size() + " Policies)");
+        System.out.println();
+        System.out.println("| Metric | FCFS | SJF | SRTF | RR (q=2.0) | HRRN |");
+        System.out.println("| :--- | ---: | ---: | ---: | ---: | ---: |");
+
+        String[] names = {"FCFS", "SJF", "SRTF", "RR", "HRRN"};
+        String[] metrics = {
+                "Total Completion Time (s)",
+                "Average Turnaround Time (s)",
+                "Average Waiting Time (s)",
+                "Average Response Time (s)",
+                "CPU Utilization (%)",
+                "System Throughput (proc/s)",
+                "Avg. Ready Queue Length"
+        };
+
+        for (String metric : metrics) {
+            System.out.print("| " + metric + " |");
+
+            for (String name : names) {
+                Metrics m = findMetric(results, name);
+
+                if (m == null) {
+                    System.out.print(" N/A |");
+                    continue;
+                }
+
+                double value;
+
+                switch (metric) {
+                    case "Total Completion Time (s)":
+                        value = m.completionTime / 1000.0;
+                        System.out.printf(Locale.US, " %.3f |", value);
+                        break;
+                    case "Average Turnaround Time (s)":
+                        value = m.averageTurnaround / 1000.0;
+                        System.out.printf(Locale.US, " %.5f |", value);
+                        break;
+                    case "Average Waiting Time (s)":
+                        value = m.averageWaiting / 1000.0;
+                        System.out.printf(Locale.US, " %.5f |", value);
+                        break;
+                    case "Average Response Time (s)":
+                        value = m.averageResponse / 1000.0;
+                        System.out.printf(Locale.US, " %.5f |", value);
+                        break;
+                    case "CPU Utilization (%)":
+                        System.out.printf(Locale.US,
+                                " %.2f |", m.cpuUtilization);
+                        break;
+                    case "System Throughput (proc/s)":
+                        System.out.printf(Locale.US,
+                                " %.4f |", m.throughput);
+                        break;
+                    default:
+                        System.out.printf(Locale.US,
+                                " %.4f |", m.averageReadyQueueLength);
+                        break;
+                }
+            }
+
+            System.out.println();
+        }
+    }
+
+    private static Metrics findMetric(List<Metrics> results, String name) {
+        for (Metrics m : results) {
+            if (name.equals("RR")) {
+                if ("RR (q=2.0)".equals(m.name)) {
+                    return m;
+                }
+            } else if (name.equals(m.name)) {
+                return m;
+            }
+        }
+
+        return null;
+    }
+
+    static void runQuantumExperiment(Process[] workload, double quantum) {
+        Metrics m = runPolicy(workload, Policy.RR, quantum, false);
+
+        System.out.println();
+        System.out.printf(Locale.US,
+                "Round Robin quantum experiment: q = %.1f ms%n", quantum);
+        System.out.printf(Locale.US,
+                "Total completion time:       %.2f ms%n", m.completionTime);
+        System.out.printf(Locale.US,
+                "Average turnaround time:     %.2f ms%n",
+                m.averageTurnaround);
+        System.out.printf(Locale.US,
+                "Average waiting time:        %.2f ms%n",
+                m.averageWaiting);
+        System.out.printf(Locale.US,
+                "Average response time:       %.2f ms%n",
+                m.averageResponse);
+        System.out.printf(Locale.US,
+                "CPU utilization:             %.2f%%%n",
+                m.cpuUtilization);
+        System.out.printf(Locale.US,
+                "Throughput:                  %.4f processes/sec%n",
+                m.throughput);
+        System.out.printf(Locale.US,
+                "Average ready queue length:  %.4f%n",
+                m.averageReadyQueueLength);
+    }
+
     public static void main(String[] args) {
         Path inputPath = args.length > 0
                 ? Path.of(args[0])
                 : Path.of("processes.dat");
+
+        boolean runQuantumExperiments =
+                args.length > 1 && args[1].equalsIgnoreCase("--quantum-tests");
 
         try {
             Process[] workload = loadProcesses(inputPath);
@@ -464,22 +609,26 @@ public class CPUSchedulingSimulator {
                 return;
             }
 
-            System.out.println(
-                    "Loaded workload: " + workload.length + " processes"
-            );
-            System.out.println(
-                    "Input file: " + inputPath.toAbsolutePath()
-            );
+            System.out.println("Loaded workload: " + workload.length
+                    + " processes");
+            System.out.println("Input file: " + inputPath.toAbsolutePath());
+
+            List<Metrics> results = new ArrayList<>();
 
             for (Policy policy : Policy.values()) {
-                Process[] simulationWorkload =
-                        copyWorkload(workload);
+                Metrics m = runPolicy(
+                        workload, policy, RR_QUANTUM, true
+                );
+                results.add(m);
+            }
 
-                Simulation simulation =
-                        new Simulation(simulationWorkload, policy);
+            printComparisonTable(results);
 
-                simulation.run();
-                simulation.printSummary();
+            if (runQuantumExperiments) {
+                System.out.println();
+                System.out.println("=== Additional Quantum Experiments ===");
+                runQuantumExperiment(workload, 0.5);
+                runQuantumExperiment(workload, 10.0);
             }
 
         } catch (IOException e) {
