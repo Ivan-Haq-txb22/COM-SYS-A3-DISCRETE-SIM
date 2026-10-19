@@ -2,12 +2,10 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
-import java.util.Queue;
 
 /**
  * CS 3360 Assignment 3
@@ -74,9 +72,13 @@ public class CPUSchedulingSimulator {
         }
     }
 
+    enum Policy {
+        FCFS, SJF
+    }
+
     /**
-     * Step 2-3 event engine.
-     * Step 3 implements FCFS CPU dispatch and process completion.
+     * Discrete-event engine supporting FCFS and non-preemptive SJF.
+     * The event handling is shared; only the ready-queue selection changes.
      */
     static class Simulation {
         private final PriorityQueue<Event> eventQueue =
@@ -85,8 +87,9 @@ public class CPUSchedulingSimulator {
                           .thenComparingLong(e -> e.sequence)
             );
 
-        // FCFS ready queue: processes wait in arrival order.
-        private final Queue<Process> readyQueue = new ArrayDeque<>();
+        // A list lets SJF inspect all waiting processes before dispatch.
+        private final List<Process> readyQueue = new ArrayList<>();
+        private final Policy policy;
 
         private double clock = 0.0;
         private double cpuBusyTime = 0.0;
@@ -96,7 +99,8 @@ public class CPUSchedulingSimulator {
         private int completedProcesses = 0;
         private Process runningProcess = null;
 
-        Simulation(Process[] processes) {
+        Simulation(Process[] processes, Policy policy) {
+            this.policy = policy;
             for (Process process : processes) {
                 scheduleEvent(process.arrivalTime, EventType.ARR, process);
             }
@@ -112,10 +116,10 @@ public class CPUSchedulingSimulator {
         }
 
         /**
-         * Run FCFS using discrete events. The clock advances only to the
-         * next arrival or CPU completion, never one millisecond at a time.
+         * Run the selected non-preemptive policy using discrete events.
+         * The clock advances only to an arrival or CPU completion.
          */
-        void runFCFS() {
+        void run() {
             while (!eventQueue.isEmpty()) {
                 Event event = eventQueue.poll();
 
@@ -194,7 +198,28 @@ public class CPUSchedulingSimulator {
                 return;
             }
 
-            runningProcess = readyQueue.remove();
+            int selectedIndex = 0;
+
+            if (policy == Policy.SJF) {
+                // Non-preemptive SJF: choose the smallest ORIGINAL service
+                // time among processes currently waiting in the ready queue.
+                // If service times tie, choose the smaller process ID.
+                for (int i = 1; i < readyQueue.size(); i++) {
+                    Process candidate = readyQueue.get(i);
+                    Process selected = readyQueue.get(selectedIndex);
+
+                    int byService = Double.compare(
+                        candidate.serviceTime, selected.serviceTime
+                    );
+                    if (byService < 0
+                        || (byService == 0 && candidate.id < selected.id)) {
+                        selectedIndex = i;
+                    }
+                }
+            }
+            // For FCFS, selectedIndex stays 0, preserving queue order.
+
+            runningProcess = readyQueue.remove(selectedIndex);
 
             if (runningProcess.startTime < 0.0) {
                 runningProcess.startTime = clock;
@@ -205,8 +230,8 @@ public class CPUSchedulingSimulator {
 
             if (completedProcesses < 5) {
                 System.out.printf(
-                    "t = %10.2f ms | DISPATCH | Process %d starts; expected completion %.2f ms%n",
-                    clock, runningProcess.id, finishTime
+                    "t = %10.2f ms | DISPATCH | %s selects Process %d; expected completion %.2f ms%n",
+                    clock, policy, runningProcess.id, finishTime
                 );
             }
         }
@@ -235,7 +260,7 @@ public class CPUSchedulingSimulator {
             double avgReadyQueueLength = clock > 0.0 ? readyQueueArea / clock : 0.0;
 
             System.out.println();
-            System.out.println("Step 3 FCFS simulation summary");
+            System.out.println("Step 3-4 " + policy + " simulation summary");
             System.out.printf("Arrival events processed: %d%n", arrivalEventsProcessed);
             System.out.printf("Processes completed: %d%n", completedProcesses);
             System.out.printf("Simulation completion time: %.2f ms (%.4f s)%n",
@@ -373,11 +398,17 @@ public class CPUSchedulingSimulator {
             printWorkloadSummary(workload, inputFile);
 
             System.out.println();
-            System.out.println("Step 3: Running FCFS with the discrete-event engine...");
-            Process[] simulationProcesses = copyWorkload(workload);
-            Simulation simulation = new Simulation(simulationProcesses);
-            simulation.runFCFS();
-            simulation.printSummary(simulationProcesses);
+            System.out.println("Step 3-4: Running FCFS and SJF with the discrete-event engine...");
+
+            Process[] fcfsProcesses = copyWorkload(workload);
+            Simulation fcfsSimulation = new Simulation(fcfsProcesses, Policy.FCFS);
+            fcfsSimulation.run();
+            fcfsSimulation.printSummary(fcfsProcesses);
+
+            Process[] sjfProcesses = copyWorkload(workload);
+            Simulation sjfSimulation = new Simulation(sjfProcesses, Policy.SJF);
+            sjfSimulation.run();
+            sjfSimulation.printSummary(sjfProcesses);
         } catch (IOException e) {
             System.err.println("Could not load the Assignment 1 workload: " + e.getMessage());
             System.err.println("Make sure processes.dat exists and contains records formatted as:");
